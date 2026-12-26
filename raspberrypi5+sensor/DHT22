@@ -1,0 +1,69 @@
+import time
+import lgpio
+
+# 設定 GPIO 腳位 (GPIO 4 對應樹莓派實體 Pin 7)
+PIN = 4
+h = lgpio.gpiochip_open(0)
+
+def read_dht22(handle, pin):
+    # 1. 發送 DHT22 啟動訊號 (拉低電位 2ms)
+    lgpio.gpio_claim_output(handle, pin, 0)
+    time.sleep(0.002)
+    lgpio.gpio_free(handle, pin)
+    
+    # 2. 切換為輸入模式接收感測器脈衝
+    lgpio.gpio_claim_input(handle, pin)
+    
+    data = []
+    last_level = 1
+    last_tick = time.perf_counter_ns()
+    timeout = last_tick + 100_000_000  # 100ms 超時保護
+    
+    while time.perf_counter_ns() < timeout and len(data) < 85:
+        level = lgpio.gpio_read(handle, pin)
+        if level != last_level:
+            now = time.perf_counter_ns()
+            data.append((last_level, (now - last_tick) / 1000.0))  # 轉為微秒
+            last_level = level
+            last_tick = now
+            
+    lgpio.gpio_free(handle, pin)
+    
+    # 3. 解析高電位脈衝長度 (>50us 為 1，否則為 0)
+    high_pulses = [duration for lvl, duration in data if lvl == 1]
+    if len(high_pulses) < 40:
+        raise RuntimeError("讀取不完整，準備重試...")
+        
+    bits = [1 if d > 50 else 0 for d in high_pulses[-40:]]
+    bytes_val = [sum(bits[i*8 + j] << (7 - j) for j in range(8)) for i in range(5)]
+    
+    # 4. 驗證校驗碼 (Checksum)
+    if (bytes_val[0] + bytes_val[1] + bytes_val[2] + bytes_val[3]) & 0xFF != bytes_val[4]:
+        raise RuntimeError("校驗碼錯誤，準備重試...")
+        
+    # 5. DHT22 16-bit 溫濕度換算公式
+    humidity = ((bytes_val[0] << 8) + bytes_val[1]) / 10.0
+    temp_raw = ((bytes_val[2] & 0x7F) << 8) + bytes_val[3]
+    temperature = temp_raw / 10.0
+    if bytes_val[2] & 0x80:  # 最高位為 1 代表負溫
+        temperature = -temperature
+        
+    return temperature, humidity
+
+def main():
+    print("開始讀取 DHT22 溫濕度數據 (按 Ctrl+C 停止)...")
+    try:
+        while True:
+            try:
+                temp, hum = read_dht22(h, PIN)
+                print(f"溫度: {temp:.1f} °C  |  濕度: {hum:.1f} %")
+            except RuntimeError as e:
+                print(f"[提示] {e}")
+            time.sleep(2.0)  # DHT22 採樣間隔需至少 2 秒
+    except KeyboardInterrupt:
+        print("\n程式已停止。")
+    finally:
+        lgpio.gpiochip_close(h)
+
+if __name__ == "__main__":
+    main()
